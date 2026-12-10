@@ -1,0 +1,150 @@
+name: Sync TrustedTokens Catalog
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-trustedtokens
+  cancel-in-progress: false
+
+jobs:
+  # Runs repository code and the catalog API key, but never the PR token. It
+  # keeps dev on top of upstream, builds the trustedtokens branch from
+  # upstream/dev and pushes it with the workflow token.
+  sync:
+    if: github.repository == 'TNG/trustedtokens-in-models.dev'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      changed: ${{ steps.sync.outputs.changed }}
+
+    steps:
+      - name: Check out automation
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: automation
+          persist-credentials: false
+
+      - name: Check out dev
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: dev
+          path: repo
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Re-sync dev with upstream
+        working-directory: repo
+        run: |
+          set -euo pipefail
+          git config user.name "trustedtokens-sync[bot]"
+          git config user.email "trustedtokens-sync[bot]@users.noreply.github.com"
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream https://github.com/anomalyco/models.dev.git
+          else
+            git remote add upstream https://github.com/anomalyco/models.dev.git
+          fi
+          git fetch --no-tags upstream dev
+          # Keep the fork's automation commit(s) on top of upstream instead of
+          # hard-resetting dev and deleting this workflow.
+          git rebase upstream/dev
+          git push --force-with-lease origin dev
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+
+      # The PR branch is based on upstream/dev, not on the fork's dev, so the
+      # automation commit never appears in the upstream pull request.
+      - name: Create sync branch
+        working-directory: repo
+        run: git switch -C trustedtokens upstream/dev
+
+      - name: Install dependencies
+        working-directory: repo
+        run: bun install --frozen-lockfile
+
+      - name: Sync TrustedTokens catalog
+        id: sync
+        working-directory: repo
+        env:
+          TRUSTEDTOKENS_API_KEY: ${{ secrets.TRUSTEDTOKENS_API_KEY }}
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/trustedtokens-report.md"
+          bun ../automation/.github/trustedtokens/sync.ts --root . --report "$report"
+
+          if [ -z "$(git status --porcelain -- providers/trustedtokens)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          bun validate >/dev/null
+          printf '\nValidation: `bun validate` passed.\n' >> "$report"
+          git add providers/trustedtokens
+          git commit -m "chore(sync): update TrustedTokens model catalog"
+          git push --force origin trustedtokens
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload sync report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: trustedtokens-report
+          path: ${{ runner.temp }}/trustedtokens-report.md
+          if-no-files-found: ignore
+          retention-days: 1
+
+  # Opens or updates the upstream pull request with the technical user's token.
+  # It never runs repository code, so the token is not exposed to a checkout.
+  publish:
+    needs: sync
+    if: always() && needs.sync.result == 'success' && github.repository == 'TNG/trustedtokens-in-models.dev'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Download sync report
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: trustedtokens-report
+          path: ${{ runner.temp }}/trustedtokens-report
+
+      - name: Open, update or close the upstream pull request
+        env:
+          GH_TOKEN: ${{ secrets.TRUSTEDTOKENS_PR_TOKEN }}
+          GH_REPO: anomalyco/models.dev
+          CHANGED: ${{ needs.sync.outputs.changed }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/trustedtokens-report/trustedtokens-report.md"
+          if [ ! -f "$report" ]; then
+            printf '# TrustedTokens catalog sync\n' > "$report"
+          fi
+          printf '\n---\nWorkflow run: %s\n' "$RUN_URL" >> "$report"
+
+          pr=$(gh pr list --head TNG:trustedtokens --state open --json number --jq '.[0].number // empty')
+          title="chore(sync): update TrustedTokens model catalog"
+
+          if [ "$CHANGED" = "true" ]; then
+            if [ -n "$pr" ]; then
+              gh pr edit "$pr" --title "$title" --body-file "$report"
+            else
+              gh pr create --base dev --head TNG:trustedtokens --title "$title" --body-file "$report"
+            fi
+          elif [ -n "$pr" ]; then
+            gh pr close "$pr" --comment "No TrustedTokens catalog drift found; closing this pull request." \
+              || echo "::warning::could not close pull request #$pr"
+            gh api --method DELETE "repos/TNG/trustedtokens-in-models.dev/git/refs/heads/trustedtokens" >/dev/null 2>&1 \
+              || echo "::warning::could not delete the trustedtokens branch"
+          fi
