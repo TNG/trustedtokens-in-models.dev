@@ -45,6 +45,8 @@ Options:
 - New model files are v2 TOMLs generated from the catalog API. A `base_model` is
   resolved from `models/`; models without a matching lab file are written as
   standalone entries and called out in the PR body.
+- The catalog slug drops the host's grouping prefixes (`tng/`, `tng-internal/`,
+  `tng-embedding/`, `tng-decision/`). `tngtech/` is a lab name and is kept.
 - Prices are omitted: the host publishes EUR per 1M tokens, while catalog cost
   tables are USD.
 - Existing files keep their hand-written header comments. Only served context and
