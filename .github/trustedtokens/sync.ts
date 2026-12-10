@@ -25,7 +25,9 @@ const EMBEDDINGS_SDK = "@opencode/ai/providers/openai-compatible/embeddings";
 
 // A narrower API key returns a narrower catalog, so this is only a guard against
 // a broken/truncated response, not a statement about the expected catalog size.
-const MIN_REMOTE_MODELS = 5;
+const MIN_REMOTE_MODELS = 10;
+const REQUEST_TIMEOUT_MS = 30_000;
+const REQUEST_ATTEMPTS = 3;
 
 interface ApiModel {
   id: string;
@@ -61,12 +63,18 @@ interface Change {
   standalone?: boolean;
 }
 
+interface Skipped {
+  id: string;
+  reason: string;
+}
+
 interface Summary {
   accessed: string;
   remote: number;
   added: Change[];
   removed: Change[];
   updated: Change[];
+  skipped: Skipped[];
   unchanged: number;
   warnings: string[];
   providerChanged: boolean;
@@ -118,6 +126,7 @@ function option(name: string): string | undefined {
 const root = path.resolve(option("--root") ?? process.cwd());
 const dryRun = process.argv.includes("--dry-run");
 const reportPath = option("--report");
+const baselinePath = option("--baseline");
 const apiKey = process.env.TRUSTEDTOKENS_API_KEY;
 
 if (!apiKey) {
@@ -131,15 +140,32 @@ const accessed = new Date().toISOString().slice(0, 10);
 // Fetch and parse the source
 // ---------------------------------------------------------------------------
 
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function fetchModels(): Promise<ApiModel[]> {
-  const response = await fetch(API_URL, {
-    headers: {
-      Accept: "application/json",
-      Authorization: `Bearer ${key}`,
-    },
-  });
-  if (!response.ok) {
-    throw new Error(`TrustedTokens models request failed: ${response.status} ${response.statusText}`);
+  let response: Response | undefined;
+  let lastError: unknown;
+  for (let attempt = 0; attempt < REQUEST_ATTEMPTS; attempt++) {
+    try {
+      response = await fetch(API_URL, {
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${key}`,
+        },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      if (response.ok) break;
+      lastError = new Error(`TrustedTokens models request failed: ${response.status} ${response.statusText}`);
+      if (response.status !== 429 && response.status < 500) break;
+    } catch (error) {
+      lastError = error;
+    }
+    if (attempt + 1 < REQUEST_ATTEMPTS) await sleep(500 * 2 ** attempt);
+  }
+  if (response === undefined || !response.ok) {
+    throw lastError instanceof Error ? lastError : new Error("TrustedTokens models request failed");
   }
   const body = (await response.json()) as { data?: unknown };
   if (!Array.isArray(body.data)) {
@@ -246,8 +272,8 @@ async function labModels(): Promise<Map<string, string>> {
 
 interface Lab {
   type?: string;
-  limit?: { context?: number; output?: number };
-  modalities?: unknown;
+  limit?: { context?: number; input?: number; output?: number };
+  modalities?: { input?: string[]; output?: string[] };
   capabilities?: {
     tools?: { supported?: boolean };
     reasoning?: { supported?: boolean };
@@ -295,7 +321,10 @@ function resolveBaseModel(id: string, labs: Map<string, string>): string | undef
   }
 
   const alias = BASE_MODEL_ALIASES[base.toLowerCase()] ?? BASE_MODEL_ALIASES[stripped.toLowerCase()];
-  if (alias !== undefined) return labs.get(alias.toLowerCase()) ?? alias;
+  if (alias !== undefined) {
+    const match = labs.get(alias.toLowerCase());
+    if (match !== undefined) return match;
+  }
 
   for (const variant of variants) {
     const match = labs.get(variant.toLowerCase());
@@ -338,15 +367,84 @@ function reasoningDoc(model: ApiModel): Doc | undefined {
 
 function inputModalities(model: ApiModel): string[] {
   const values = model.architecture?.input_modalities ?? ["text"];
-  const allowed = new Set(["text", "image", "audio", "video"]);
-  return values.filter((value) => allowed.has(value));
+  const allowed = new Set(["text", "image", "audio", "video", "application/pdf"]);
+  const normalized = values.map((value) => (value === "file" || value === "pdf" ? "application/pdf" : value));
+  const filtered = normalized.filter((value) => allowed.has(value));
+  return filtered.length > 0 ? filtered : ["text"];
 }
 
 function outputModalities(model: ApiModel, kind: "chat" | "embedding" | "decision"): string[] {
   if (kind === "embedding") return ["embedding"];
   if (kind === "decision") return ["decision"];
-  const values = model.architecture?.output_modalities ?? ["text"];
-  return values.filter((value) => value !== "embedding" && value !== "embeddings");
+  const values = (model.architecture?.output_modalities ?? ["text"]).filter(
+    (value) => value !== "embedding" && value !== "embeddings",
+  );
+  return values.length > 0 ? values : ["text"];
+}
+
+function modalityKind(value: string) {
+  if (value === "text") return "text";
+  if (value === "image" || value.startsWith("image/")) return "image";
+  if (value === "audio" || value.startsWith("audio/")) return "audio";
+  if (value === "video" || value.startsWith("video/")) return "video";
+  if (value === "application/pdf" || value === "pdf") return "pdf";
+  return value;
+}
+
+// A host inherits the lab's modalities through base_model. When the host serves
+// fewer input kinds than the lab (for example no video), write the served kinds
+// as an override, keeping the lab's specific MIME entries for the kinds it does
+// serve. Existing files with a hand-authored modalities table are left alone.
+function modalityOverride(
+  model: ApiModel,
+  lab: Lab | undefined,
+  existing: Doc | undefined,
+): { input: string[]; output: string[] } | undefined {
+  if (existing?.modalities !== undefined) return undefined;
+
+  // An absent or empty modality list is unknown, not text-only: leave the lab's
+  // modalities inherited instead of narrowing them.
+  if (!Array.isArray(model.architecture?.input_modalities) || model.architecture.input_modalities.length === 0) {
+    return undefined;
+  }
+  const labInput = lab?.modalities?.input;
+  const labOutput = lab?.modalities?.output;
+  if (!Array.isArray(labInput) || !Array.isArray(labOutput)) return undefined;
+
+  const servedInput = inputModalities(model);
+  const servedKinds = new Set(servedInput.map(modalityKind));
+  const covered = new Set<string>();
+  const input: string[] = [];
+
+  for (const value of labInput) {
+    const kind = modalityKind(value);
+    if (servedKinds.has(kind)) {
+      input.push(value);
+      covered.add(kind);
+    }
+  }
+  for (const value of servedInput) {
+    const kind = modalityKind(value);
+    if (!covered.has(kind)) {
+      input.push(value);
+      covered.add(kind);
+    }
+  }
+  if (input.length === 0) input.push("text");
+
+  const labInputKinds = new Set(labInput.map(modalityKind));
+  const inputExtra = [...labInputKinds].some((kind) => !servedKinds.has(kind))
+    || servedInput.some((value) => !labInputKinds.has(modalityKind(value)));
+
+  const kind = kindOf(model, lab);
+  const servedOutput = outputModalities(model, kind);
+  const servedOutputKinds = new Set(servedOutput.map(modalityKind));
+  const labOutputKinds = new Set(labOutput.map(modalityKind));
+  const outputExtra = [...labOutputKinds].some((outputKind) => !servedOutputKinds.has(outputKind))
+    || servedOutput.some((value) => !labOutputKinds.has(modalityKind(value)));
+
+  if (!inputExtra && !outputExtra) return undefined;
+  return { input, output: servedOutput };
 }
 
 function isoDate(value: number | null | undefined): string {
@@ -377,18 +475,22 @@ function buildDoc(
   doc.schema = 2;
 
   if (baseModel !== undefined) {
-    if (doc.base_model === undefined) doc.base_model = baseModel;
+    doc.base_model = baseModel;
   } else if (existing === undefined) {
     doc.type = kind;
     doc.name = model.name ?? model.id;
     doc.description = model.description ?? `${model.name ?? model.id} served by TrustedTokens.`;
-    doc.open_weights = OPEN_WEIGHTS_OVERRIDES[model.id]
-      ?? (model.hugging_face_id !== null && model.hugging_face_id !== undefined);
+    doc.open_weights = OPEN_WEIGHTS_OVERRIDES[model.id] ?? Boolean(model.hugging_face_id);
     doc.release_date = isoDate(model.created);
     doc.modalities = {
       input: inputModalities(model),
       output: outputModalities(model, kind),
     };
+  }
+
+  if (baseModel !== undefined && existing?.modalities === undefined) {
+    const modalities = modalityOverride(model, lab, existing);
+    if (modalities !== undefined) doc.modalities = modalities;
   }
 
   const isNew = existing === undefined;
@@ -434,12 +536,18 @@ function buildDoc(
     const hasOwnContext = doc.limit?.context !== undefined;
     if (baseModel === undefined) {
       // A standalone file needs a v1 output limit; the served context is the only
-      // upper bound the catalog API states.
-      doc.limit = { ...(doc.limit ?? {}), context, output: kind === "decision" ? 0 : context };
+      // upper bound the catalog API states for chat, and non-chat models do not
+      // generate output tokens.
+      doc.limit = { ...(doc.limit ?? {}), context, output: kind === "chat" ? context : 0 };
     } else if (hasOwnContext || !Number.isFinite(labContext) || labContext !== context) {
       doc.limit = { ...(doc.limit ?? {}), context };
       const labOutput = Number(lab?.limit?.output);
       if (Number.isFinite(labOutput) && labOutput > context) doc.limit.output = context;
+      const labInput = Number(lab?.limit?.input);
+      if ((Number.isFinite(labInput) && labInput > context)
+        || (Number.isFinite(Number(doc.limit.input)) && Number(doc.limit.input) > context)) {
+        doc.limit.input = context;
+      }
     }
   }
 
@@ -493,13 +601,19 @@ function stable(value: unknown): string {
 }
 
 function headerFor(model: ApiModel, kind: "chat" | "embedding" | "decision", baseModel: string | undefined) {
-  const lines = [`# Catalog: ${API_URL} (accessed ${accessed}).`];
-  if (baseModel === undefined) lines.push("# Generated from the catalog API; no lab model matches this id.");
+  const lines = [`# Catalog: ${API_URL}.`];
+  if (baseModel === undefined) {
+    lines.push("# Generated from the catalog API; no lab model matches this id.");
+    lines.push("# release_date is the host catalog listing date, not the model's publication date.");
+  }
   if (kind === "embedding") {
     lines.push("# Embeddings: POST https://api.trustedtokens.eu/v1/embeddings (OpenAI-compatible).");
   }
   if (model.id === "auto") {
     lines.push("# Router: `auto` picks an available model per request; it is not a single model.");
+  }
+  if (baseModel === undefined && kind === "chat") {
+    lines.push("# Output limit: the catalog API publishes none; the served context is used as the upper bound.");
   }
   lines.push("# Pricing: the host publishes EUR per 1M tokens; omitted here rather than converted to USD.");
   const reasoning = model.reasoning;
@@ -537,10 +651,32 @@ const summary: Summary = {
   added: [],
   removed: [],
   updated: [],
+  skipped: [],
   unchanged: 0,
   warnings: [],
   providerChanged: false,
 };
+
+// `--baseline` holds the catalog ids from the previous run's PR body. If the
+// API now omits one that was never merged into the local catalog, it is a
+// partial response or a visibility change, not a removal we can verify.
+let baselineIDs: string[] = [];
+if (baselinePath !== undefined) {
+  try {
+    const parsed = JSON.parse(await readFile(baselinePath, "utf8"));
+    if (Array.isArray(parsed)) baselineIDs = parsed.filter((value): value is string => typeof value === "string");
+  } catch {
+    // No previous PR/report: start without a baseline.
+  }
+}
+const missingBaseline = baselineIDs.filter(
+  (id) => !remote.has(id.toLowerCase()) && !locals.has(id.toLowerCase()),
+);
+if (missingBaseline.length > 0) {
+  throw new Error(
+    `TrustedTokens /v1/models dropped models from the previous run that are not in the local catalog: ${missingBaseline.join(", ")}; refusing to sync (re-run if this was a partial response)`,
+  );
+}
 
 const removals = [...locals.values()].filter((local) => !remote.has(local.id.toLowerCase()));
 // A key with narrower visibility must not silently delete the extra models.
@@ -556,19 +692,61 @@ if (typeof formatModelV2 !== "function") {
   throw new Error("Could not load formatModelV2 from packages/core/src/model-file-v2.ts");
 }
 
+const desiredIDs = new Set<string>();
 for (const model of models) {
   const id = catalogID(model.id);
   const local = locals.get(id.toLowerCase());
-  const relative = `${id}.toml`;
-  const file = path.join(root, MODELS_DIR, ...relative.split("/"));
+  const catalogId = local?.id ?? id;
+  const relative = local === undefined
+    ? `${id}.toml`
+    : path.relative(path.join(root, MODELS_DIR), local.file).split(path.sep).join("/");
+  const file = local?.file ?? path.join(root, MODELS_DIR, ...relative.split("/"));
   const existingText = local === undefined ? undefined : await readFile(local.file, "utf8");
   const split = existingText === undefined ? undefined : splitHeader(existingText);
   const existing = split === undefined ? undefined : (Bun.TOML.parse(split.body) as Doc);
-  const baseModel = local === undefined
-    ? resolveBaseModel(model.id, labs)
-    : (existing?.base_model as string | undefined);
+
+  let baseModel: string | undefined;
+  if (local === undefined) {
+    baseModel = resolveBaseModel(model.id, labs);
+  } else {
+    baseModel = existing?.base_model as string | undefined;
+    if (baseModel !== undefined && !labs.has(baseModel.toLowerCase())) {
+      const resolved = resolveBaseModel(model.id, labs);
+      if (resolved !== undefined) {
+        baseModel = resolved;
+      } else {
+        throw new Error(
+          `Existing base_model "${baseModel}" for ${catalogId} is not in models/; add the lab file or fix the provider file.`,
+        );
+      }
+    }
+  }
+
+  if (baseModel !== undefined) {
+    baseModel = labs.get(baseModel.toLowerCase()) ?? baseModel;
+  }
+
   const lab = await readLab(baseModel);
   const kind = kindOf(model, lab);
+
+  // The host rejects Chat Completions for tng-decision models. Publishing one
+  // with the provider's default chat API would create a broken entry, so leave
+  // it out until the decisions surface is modeled. The source prefix is also a
+  // signal when a lab file is missing and the API reports text output.
+  if (kind === "decision" || /^tng-decision\//i.test(model.id)) {
+    if (existing !== undefined) {
+      summary.warnings.push(
+        `Existing decision file ${catalogId} was left untouched; the host does not serve it on Chat Completions.`,
+      );
+    }
+    summary.skipped.push({
+      id: catalogId,
+      reason: "decision models are not served on Chat Completions",
+    });
+    continue;
+  }
+
+  desiredIDs.add(catalogId);
   const doc = buildDoc(model, baseModel, lab, existing);
 
   if (existing !== undefined && stable(existing) === stable(doc)) {
@@ -583,14 +761,14 @@ for (const model of models) {
 
   if (existing === undefined) {
     summary.added.push({
-      id,
+      id: catalogId,
       relative,
       baseModel,
       standalone: baseModel === undefined,
     });
   } else {
     summary.updated.push({
-      id,
+      id: catalogId,
       relative,
       baseModel,
       standalone: baseModel === undefined,
@@ -639,11 +817,16 @@ if (summary.added.some((change) => change.standalone)) {
 // Report
 // ---------------------------------------------------------------------------
 
+function mdCell(value: string) {
+  return value.replaceAll("|", "\\|");
+}
+
 function table(changes: Change[]) {
   if (changes.length === 0) return ["_None._"];
   const lines = ["| model | base_model |", "| --- | --- |"];
   for (const change of changes) {
-    lines.push(`| \`${change.id}\` | ${change.baseModel === undefined ? "_(standalone)_" : `\`${change.baseModel}\``} |`);
+    const baseModel = change.baseModel === undefined ? "_(standalone)_" : `\`${mdCell(change.baseModel)}\``;
+    lines.push(`| \`${mdCell(change.id)}\` | ${baseModel} |`);
   }
   return lines;
 }
@@ -668,13 +851,23 @@ const report = [
   "",
   ...table(summary.updated),
   "",
+  `## Skipped (${summary.skipped.length})`,
+  "",
+  ...(summary.skipped.length === 0
+    ? ["_None._"]
+    : summary.skipped.map((change) => `- \`${mdCell(change.id)}\`: ${change.reason}`)),
+  "",
   `Unchanged: ${summary.unchanged}.`,
   "",
   "Prices are omitted: the host publishes EUR per 1M tokens, and the catalog's cost tables are USD.",
-  ...(summary.providerChanged ? ["", "`providers/trustedtokens/provider.toml` was updated to describe the cataloged surfaces."] : []),
+  ...(summary.providerChanged
+    ? ["", `\`providers/trustedtokens/provider.toml\` ${dryRun ? "would be" : "was"} updated to describe the cataloged surfaces.`]
+    : []),
   ...(summary.warnings.length === 0
     ? []
     : ["", "## Warnings", "", ...summary.warnings.map((warning) => `- ${warning}`)]),
+  "",
+  `<!-- trustedtokens-remote-ids: ${JSON.stringify([...desiredIDs])} -->`,
   "",
 ].join("\n");
 
@@ -684,8 +877,9 @@ if (reportPath !== undefined) {
 }
 
 console.log(
-  `TrustedTokens: ${summary.added.length} added, ${summary.removed.length} removed, ${summary.updated.length} updated, ${summary.unchanged} unchanged${dryRun ? " (dry run)" : ""}.`,
+  `TrustedTokens: ${summary.added.length} added, ${summary.removed.length} removed, ${summary.updated.length} updated, ${summary.skipped.length} skipped, ${summary.unchanged} unchanged${dryRun ? " (dry run)" : ""}.`,
 );
 for (const change of summary.added) console.log(`  + ${change.relative}${change.baseModel === undefined ? " (standalone)" : ` -> ${change.baseModel}`}`);
 for (const change of summary.removed) console.log(`  - ${change.relative}`);
 for (const change of summary.updated) console.log(`  ~ ${change.relative}`);
+for (const change of summary.skipped) console.log(`  ! ${change.id} (${change.reason})`);
