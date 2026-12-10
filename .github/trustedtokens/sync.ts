@@ -99,7 +99,7 @@ const OPEN_WEIGHTS_OVERRIDES: Record<string, boolean> = {
   "tng-internal/tngtech/olmocr-7B-faithful": true,
 };
 
-const GROUP_PREFIX = /^(?:tng-internal|tng-embedding|tng-decision)\//i;
+const GROUP_PREFIX = /^(?:tng|tng-internal|tng-embedding|tng-decision)\//i;
 const QUANT_SUFFIX = /-(?:fp8|fp4|fp6|int4|int8|awq|gptq|gguf|bf16|fp16|fp32|nf4)$/i;
 const DATE_SUFFIX = /-\d{4}$/;
 const LONG_CONTEXT_SUFFIX = /-long-context$/i;
@@ -157,6 +157,7 @@ async function fetchModels(): Promise<ApiModel[]> {
       throw new Error("TrustedTokens /v1/models returned a model without an id");
     }
     assertSafeRelativeId(model.id);
+    assertSafeRelativeId(catalogID(model.id));
     if (seen.has(model.id)) {
       throw new Error(`TrustedTokens /v1/models lists ${model.id} twice`);
     }
@@ -180,6 +181,16 @@ function assertSafeRelativeId(id: string) {
   ) {
     throw new Error(`Unsafe model id in TrustedTokens /v1/models: ${JSON.stringify(id)}`);
   }
+}
+
+/**
+ * The host groups internal, embedding and decision models behind a routing
+ * prefix that is not part of the model's catalog slug. The host accepts the
+ * unprefixed id, so the prefix is dropped from both the file path and the slug.
+ * `tngtech/` is a lab name, not a group, and is kept.
+ */
+function catalogID(remoteID: string) {
+  return remoteID.replace(GROUP_PREFIX, "");
 }
 
 // ---------------------------------------------------------------------------
@@ -508,7 +519,17 @@ function headerFor(model: ApiModel, kind: "chat" | "embedding" | "decision", bas
 const models = await fetchModels();
 const labs = await labModels();
 const locals = await localModels();
-const remote = new Map(models.map((model) => [model.id.toLowerCase(), model]));
+const remote = new Map<string, ApiModel>();
+for (const model of models) {
+  const id = catalogID(model.id).toLowerCase();
+  const existing = remote.get(id);
+  if (existing !== undefined && existing.id !== model.id) {
+    throw new Error(
+      `TrustedTokens ids ${existing.id} and ${model.id} both map to catalog id ${catalogID(model.id)}`,
+    );
+  }
+  remote.set(id, model);
+}
 
 const summary: Summary = {
   accessed,
@@ -536,8 +557,9 @@ if (typeof formatModelV2 !== "function") {
 }
 
 for (const model of models) {
-  const local = locals.get(model.id.toLowerCase());
-  const relative = `${model.id}.toml`;
+  const id = catalogID(model.id);
+  const local = locals.get(id.toLowerCase());
+  const relative = `${id}.toml`;
   const file = path.join(root, MODELS_DIR, ...relative.split("/"));
   const existingText = local === undefined ? undefined : await readFile(local.file, "utf8");
   const split = existingText === undefined ? undefined : splitHeader(existingText);
@@ -561,14 +583,14 @@ for (const model of models) {
 
   if (existing === undefined) {
     summary.added.push({
-      id: model.id,
+      id,
       relative,
       baseModel,
       standalone: baseModel === undefined,
     });
   } else {
     summary.updated.push({
-      id: model.id,
+      id,
       relative,
       baseModel,
       standalone: baseModel === undefined,
