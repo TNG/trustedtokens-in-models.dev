@@ -1,8 +1,20 @@
 import { z } from "zod";
 
 export const ModelFamilyValues = [
+  // Affine (Bittensor Subnet 120)
+  "affine",
+
   // Arcee
   "trinity-mini",
+
+  // Ai2
+  "molmo",
+
+  // XiaofengAlg
+  "mechvl",
+
+  // Munito OCR routes
+  "munito-ocr",
 
   // OpenAI/GPT style
   "gpt",
@@ -54,6 +66,7 @@ export const ModelFamilyValues = [
   "gemini-flash-lite",
   "gemini-embedding",
   "gemini-live",
+  "gemini-live-duplex",
   "gemini-live-translate",
   "gemini-tts-flash",
   "gemini-tts-flash-lite",
@@ -98,6 +111,7 @@ export const ModelFamilyValues = [
 
   // Alibaba Qwen
   "qwen",
+  "qwen-audio",
   "qwq",
   "wan",
   "qwen-coder",
@@ -154,9 +168,13 @@ export const ModelFamilyValues = [
   // Microsoft Phi
   "phi",
 
+  // Microsoft Harrier
+  "harrier-oss",
+
   // Moonshot Kimi
   "kimi",
   "kimi-code",
+  "kimi-flash",
   "kimi-pro",
 
   // Motif Technologies
@@ -176,6 +194,8 @@ export const ModelFamilyValues = [
   "mistral-large",
   "mistral-medium",
   "mistral-small",
+  "mistral-flash",
+  "mistral-nano",
   "mistral-nemo",
   "ministral",
   "codestral",
@@ -238,6 +258,12 @@ export const ModelFamilyValues = [
   "minimax-speech",
   "minimax-asr",
   "hailuo",
+
+  // The Biological Computing Co. (TBC)
+  "mischief",
+
+  // SenseTime SenseNova
+  "sensenova-flash",
 
   // Hunyuan
   "hunyuan",
@@ -312,6 +338,8 @@ export const ModelFamilyValues = [
 
   // Baidu Ernie
   "ernie",
+  "ernie-light-dt",
+  "unlimited-svg",
   "cobuddy",
 
   // Hermes
@@ -354,6 +382,7 @@ export const ModelFamilyValues = [
 
   // Longcat
   "longcat",
+  "longcat-flash",
 
   // Magistral
   "magistral-small",
@@ -434,6 +463,7 @@ export const ModelFamilyValues = [
   "seed-pro",
   "seed-translation",
   "seed-embedding",
+  "coze-turbo",
   "tongyi-embedding-vision",
   "tongyi-embedding-vision-flash",
 
@@ -691,6 +721,7 @@ export const ModelFamilyValues = [
   "d3-mini",
   "decider",
   "deepgram-flux",
+  "deepgram-flux-transcribe",
   "deepgram-nova",
   "devstral-medium",
   "devstral-small",
@@ -730,7 +761,9 @@ export const ModelFamilyValues = [
   "heygen-video",
   "heygen-voice",
   "heygen-voice-turbo",
+  "inworld-stt",
   "inworld-tts",
+  "inworld-tts-flash",
   "inworld-tts-max",
   "inworld-tts-mini",
   "jamba-large",
@@ -787,6 +820,7 @@ export const ModelFamilyValues = [
   "muse-ember",
   "muse-glimmer",
   "muse-image",
+  "muse-realtime",
   "muse-spark",
   "muse-transcribe",
   "muse-video",
@@ -818,6 +852,7 @@ export const ModelFamilyValues = [
   "orion-plus",
   "orion-pro",
   "orpheus",
+  "ovis-ocr",
   "p-image-edit",
   "paddleocr",
   "pangu-flash",
@@ -834,6 +869,7 @@ export const ModelFamilyValues = [
   "pplx-decider-flash",
   "pplx-embed",
   "pplx-embed-context",
+  "raven",
   "recraft-creative-upscale",
   "recraft-crisp-upscale",
   "recraft-flash",
@@ -853,6 +889,7 @@ export const ModelFamilyValues = [
   "scribe",
   "sea-lion",
   "skyfall",
+  "smaug-flash",
   "sonar-reasoning-pro",
   "sonic",
   "span",
@@ -866,6 +903,7 @@ export const ModelFamilyValues = [
   "turion-jev",
   "uae",
   "unslopnemo",
+  "visionpsy",
   "vispark-vision-large",
   "vispark-vision-medium",
   "vispark-vision-small",
@@ -881,7 +919,9 @@ export const ModelFamilyValues = [
   "voyage-rerank",
   "voyage-rerank-lite",
   "weaver",
+  "whittle",
   "wizardlm",
+  "xiaomi-ocr",
 ] as const;
 
 export const ModelFamily = z.enum(ModelFamilyValues);
@@ -891,6 +931,7 @@ export function inferKimiFamily(...values: string[]): ModelFamily | undefined {
   const target = values.join(" ").toLowerCase();
   if (!/kimi[\s_-]*k\d/.test(target)) return undefined;
   if (/code/.test(target)) return "kimi-code";
+  if (/[^a-z0-9]flash(?:$|[^a-z0-9])/.test(target)) return "kimi-flash";
   if (/[^a-z0-9]pro(?:$|[^a-z0-9])/.test(target)) return "kimi-pro";
   return "kimi";
 }

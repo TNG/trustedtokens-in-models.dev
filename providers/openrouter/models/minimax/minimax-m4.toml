@@ -10,12 +10,12 @@ output = ["text"]
 
 [capabilities]
 reasoning = { supported = true, effort = ["low", "medium", "high", "xhigh", "max"] }
-structured_output = false
+structured_output = true
 temperature = true
 tools = { supported = true, choice = ["auto", "none", "required", "tool"] }
 
 [limit]
-output = 524_288
+context = 1_048_576
 
 [api.chat-completions]
 capabilities = { system_updates = true }
